@@ -26,7 +26,7 @@ produces the same Detection3D objects the downstream pipeline consumes.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import numpy.typing as npt
@@ -57,6 +57,27 @@ class DetectorNoiseConfig:
     # Confidence model: score decreases with range + noise.
     conf_base: float = 0.95
     conf_range_falloff: float = 0.4  # score reduction at range_full_miss_m
+
+    def scaled(self, factor: float) -> DetectorNoiseConfig:
+        """Return a copy whose IMPERFECTIONS are scaled by `factor` (sensitivity sweeps).
+
+        factor 0 is a perfect detector, 1 is this config unchanged, 2 is twice as noisy.
+        Scaled: localization noise, miss rates (kept below 0.95 so some objects are
+        always detectable), occlusion boost and false-positive rate. Unchanged: the
+        geometry of the model (ranges, FP spread) and the confidence model.
+        """
+        if factor < 0.0:
+            msg = "factor must be >= 0"
+            raise ValueError(msg)
+        return replace(
+            self,
+            pos_noise_std_m=self.pos_noise_std_m * factor,
+            heading_noise_std_deg=self.heading_noise_std_deg * factor,
+            base_miss_rate=min(self.base_miss_rate * factor, 0.95),
+            max_range_miss_rate=min(self.max_range_miss_rate * factor, 0.95),
+            occlusion_miss_boost=self.occlusion_miss_boost * factor,
+            false_positive_rate=self.false_positive_rate * factor,
+        )
 
 
 class SimulatedDetector:
