@@ -1,3 +1,5 @@
+> **STATUS: DROPPED.** Real-detector integration (2a) is out of scope; see "Declared limitations" in `ARCHITECTURE_AND_PLAN.md`. Kept for reference only.
+
 # Task 2.1 Spec — Detector Integration & Achievable Cooperative Gain (Phase 2)
 
 > **STATUS UPDATE (2a blocked → 2b adopted).** The real-detector plan below (2a)
