@@ -549,21 +549,48 @@ Finishing Phases 1–5 well beats half-finishing all ten phases.
 | Phase 1 — Foundation | ✅ DONE | Repo, C++/Python build (CMake+Ninja), CI, protobuf, prior-art scan (6 papers), pybind11 bridge. 73 C++ tests + Python unit tests pass. |
 | Task 3.0 — Coordinate frames | ✅ DONE | OPV2V transform validated against OpenCOOD source; a bug (pose double-applied) was found and fixed (`0f7dc3c`, `bdde5e4`). |
 | Phase 2 — Cooperative perception measured | ✅ DONE (via 2b) | **Result 03**: cooperation lifts mAP +0.157 (+63% rel.), recall 0.45→0.70, precision flat, 225 frames, 3 seeds stable. Kill Gate A PASSED. |
-| 2a — real detector | ⏸ DEFERRED | OpenCOOD/MMDet3D blocked by Kaggle Python 3.12 (spconv/mmcv). Documented upgrade: Python-3.10 env (Colab + data subset, or local GPU). Drop-in swap; downstream identical. |
-| Phase 3 — trust + fusion depth | ▶ NEXT | See scope below. |
-| Phase 5 — learned communication policy | ◻ CORE NOVELTY (not started) | The project's differentiated contribution. |
+| 2a — real detector | ✖ DROPPED (out of scope) | OpenCOOD/MMDet3D need a Python 3.10 GPU environment that is not available (Kaggle is Python 3.12). Decision: all results use the simulated detector (GT + literature-calibrated noise). See "Declared limitations" below. `perception/detector.py` (OpenCOOD wrapper) is left as an unimplemented extension point. |
+| Phase 3 — trust + fusion depth | ✅ DONE | **Result 04/05**: trust-aware fusion, Byzantine consensus, Mahalanobis-gated tracking, agent-count saturation; adversary trust 0.05 vs honest 0.88, +0.044 mAP defended. |
+| Phase 4 — intelligent communication | ◐ CODE DONE, RESULT PENDING | Channel, budget, serializer (bounds-checked), prioritizer, **receiver belief model + receiver-aware prioritization** (Task 4.3), per-pair `NetworkSimulator`, Python bindings, `scripts/analyze_communication_bandwidth.py` (send_all / random / prioritized / receiver_aware). **Not yet run** — needs Kaggle run + `results/06_*.md` (Kill Gate B). |
+| Phase 5 — learned communication policy | ◐ CODE DONE, RESULT PENDING | `CommunicationEnv`, reward, `scripts/train_comms_policy.py` (multi-seed PPO, equal-bandwidth hand-designed baseline, paired stats `evaluation/stats.py`, policy variants `mlp` / `candidate` (permutation-equivariant per-candidate scorer) / `+bc` (imitation warm start) / `+bandit` (gamma=0); `scripts/constrained_bandwidth_sweep.py` learns an accuracy-vs-bandwidth curve with a Lagrangian bandwidth target). Policy network and imitation tested with torch; SB3 wiring not yet run. **Not yet run on Kaggle** — Kill Gate C pending. CORE NOVELTY. |
+| Phase 6 — active acquisition | ◐ CODE + HARNESS DONE, RUN PENDING | C++ `InfoValueEstimator`, `SourceSelector`, `RequestManager` + tests + bindings. Task 6.3 harness (`evaluation/active_acquisition.py`, `scripts/evaluate_active_acquisition.py`): region probes answered with ego-novel detections; time-to-detection of hidden objects, censored; bytes accounted. Logic tested on a fake backend; not yet run on data. |
+| Phase 7 — adversarial robustness | ◐ PARTIAL | Trust + Byzantine + Result 05 done. `AnomalyDetector` (physics, temporal, consensus checks) implemented + tests + bindings; consensus check now evaluated as an adversary detector in `adversarial_agent_demo.py` (flag rate adversary vs honest; `evaluation/anomaly_eval.py`). Not yet run on data; not wired into fusion. |
+| Agent runtime | ◐ DONE (untested on a full build) | `Agent` now ingests peer messages, prioritizes receiver-aware, emits messages. Fixed a use-after-move in its constructor. |
+| Phase 8 — ablation | ◐ TABLE BUILDER DONE, INPUTS PENDING | `evaluation/ablation_table.py` + `scripts/build_ablation_table.py` assemble the component table from each experiment's own result file (cooperation, trust, prioritization, receiver awareness, active acquisition, learned policy); components without an experiment (uncertainty gating, temporal tracking) are reported NOT EVALUATED. `evaluation/ablation.py` (config-driven runner) exists as an extension point; `run_ablation_suite.py` refuses to run without an evaluator. |
+| Phase 8.5 — realistic V2X | ◐ MODEL + ENV DONE, EXPERIMENT PENDING | Analytic `V2XLinkModel` (path loss, shadowing, CSMA/CA collisions, fragmentation) + `DccController` + tests; env delivers via `channel_sim` (ideal vs V2X); `scripts/transfer_experiment.py` (train ideal, test realistic over densities). **Not yet run on Kaggle.** |
+| Detector sensitivity | ◐ SCRIPT DONE, RUN PENDING | `scripts/sweep_detector_noise.py` (substitute for the dropped real detector). |
+| Phase 9 — reasoning layer | ◐ CODE DONE, NEEDS A REAL LLM | `reasoning/`: `LLMClient` (mock + OpenAI-compatible HTTP client for vLLM/Ollama), in-memory RAG store (hashing embeddings by default; optional BGE), `InvestigationAgent` (bounded tool loop, never raises), `AnomalyTrigger` (rate-limited, keeps the LLM out of any hot loop), `InvestigationTeam` (4 roles, stretch 9.4), feedback loop (advisory narrative; confidence-capped low-trust world event; acquisition targets handed to the Phase-6 RequestManager; spatial priors), learning-curve logging, `scripts/run_investigation_demo.py`, `evaluation/investigation_eval.py`. Everything is tested offline with scripted LLMs; the demo's default backend is a heuristic stand-in that is NOT an LLM. Single-vs-team comparison is meaningless until run with `--llm-url`. Deviations from the plan: explicit tool loop instead of LangGraph; in-memory store instead of Qdrant; trust nudges (9.2b-iii) not implemented. |
+| Reproducibility | ◐ ENTRY POINT DONE | `scripts/reproduce.py` registry (`--list`, `--dry-run`, `--preset fast`) for every headline result. |
+| Phase 10 — demo, paper, release | ◐ SCAFFOLDING DONE, WAITING ON RESULTS | `scripts/demo.py` (offline CLI walkthrough; UI not built), `scripts/summarize_results.py` / `evaluation/results_summary.py` (results table from result files, NOT RUN when absent), accurate `README.md`, `docs/RELEASE_CHECKLIST.md` (blocking items verified against the repo), `docs/PAPER_OUTLINE.md` (each claim mapped to its experiment and result file). Paper text, figures and the final README numbers need the Kaggle results. `pyproject.toml` now declares `stable-baselines3` and `pyyaml`. |
 
 Retracted/corrected: Results 01 and 02 originally reported inflated numbers (2.45×,
 2.38×) from the coordinate bug; both files now carry correction/retraction notices.
 Result 03 is the authoritative Phase 2 result.
 
-**Immediate next (Phase 3 scope):** (a) trust layer — down-weight disagreeing/low-quality
+**Phase 3 scope (completed — kept for reference):** (a) trust layer — down-weight disagreeing/low-quality
 agents in fusion (byzantine-aware confirmation); (b) per-agent-count breakdown of the
 Result-03 gain to show the paper's ~4-agent saturation; (c) Task 3.5 — let the Kalman
 filter own position fusion + Mahalanobis-gated association (replaces the fixed-radius
-Euclidean gate). None of these depend on 2a. The headline novelty remains Phase 5 (learned
+Euclidean gate). None of these depended on 2a. The headline novelty remains Phase 5 (learned
 RL communication policy under realistic V2X constraints, per prior_art.md Tier-3 gap).
 
+
+### Declared limitations (scope decisions)
+
+1. **No neural detector (2a dropped).** Every perception number comes from a simulated
+   detector: ground truth degraded by range/crowding-dependent dropout, localization noise
+   (σ ≤ 0.5 m) and false positives, calibrated to V2X-ViT's noisy setting. Consequences:
+   - Absolute mAP is NOT comparable to published CNN results. Report relative effects only
+     (cooperative lift, bandwidth saved, learned-vs-hand-designed at equal bandwidth).
+   - Claims are about the fusion, communication and trust layers, not about perception models.
+   - Do not compare against Where2comm/V2X-ViT on mAP (already warned against above).
+2. **Analytic V2X model.** Path loss, shadowing and a Bianchi-style CSMA/CA estimate, not a
+   packet-level MAC simulator; no C-V2X Mode 4.
+3. **Scripted adversary.** Trust/anomaly evaluation uses a scripted spoofer, not a learned attacker.
+
+**Mitigation for (1):** a detector-noise sensitivity sweep (vary dropout and noise scale) shows
+whether the conclusions hold across detector quality, which is the honest substitute for
+"works with a real detector".
 
 ### Concrete Success Criteria (define targets BEFORE building)
 

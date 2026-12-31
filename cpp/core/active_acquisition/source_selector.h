@@ -5,8 +5,10 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "cpp/core/active_acquisition/info_value.h"
@@ -24,6 +26,10 @@ struct SourceSelectionConfig {
 
   /// Minimum net value to justify sending a request.
   double min_net_value = 0.2;
+
+  /// Agents to query about a single entity (redundant sources raise cost; 1 is
+  /// the default, >1 trades bandwidth for robustness to a bad responder).
+  uint32_t max_sources_per_query = 1;
 };
 
 /// Selects which agent to query for active information acquisition.
@@ -37,6 +43,14 @@ class SourceSelector {
   /// @return Agent IDs selected for querying (may be empty if none worthwhile).
   std::vector<std::string> Select(
       const std::vector<InfoValueEstimate>& estimates) const;
+
+  /// As above, honouring requests already in flight: agents already at
+  /// `max_requests_per_agent` are skipped, and the total never exceeds
+  /// `max_total_requests` counting all outstanding requests.
+  /// @param outstanding_by_agent Number of pending requests per agent id.
+  std::vector<std::string> Select(
+      const std::vector<InfoValueEstimate>& estimates,
+      const std::unordered_map<std::string, uint32_t>& outstanding_by_agent) const;
 
  private:
   struct Impl;

@@ -54,7 +54,7 @@ def main() -> None:
         steps = 0
         done = False
         while not done:
-            action = rng.random(env.action_space.shape[0]).astype(np.float32)
+            action = rng.uniform(-5.0, 5.0, env.action_space.shape[0]).astype(np.float32)
             obs, reward, terminated, truncated, info = env.step(action)
             assert np.isfinite(reward), "non-finite reward"
             assert np.isfinite(obs).all(), "non-finite obs"

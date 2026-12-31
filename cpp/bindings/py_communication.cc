@@ -9,6 +9,7 @@
 #include "cpp/core/communication/channel.h"
 #include "cpp/core/communication/prioritizer.h"
 #include "cpp/core/communication/receiver_model.h"
+#include "cpp/core/communication/v2x_model.h"
 
 namespace py = pybind11;
 
@@ -41,7 +42,8 @@ void BindCommunication(py::module_& m) {
       .def_readwrite("receiver_id", &ChannelMessage::receiver_id)
       .def_readwrite("size_bytes", &ChannelMessage::size_bytes)
       .def_readwrite("enqueue_time_s", &ChannelMessage::enqueue_time_s)
-      .def_readwrite("delivery_time_s", &ChannelMessage::delivery_time_s);
+      .def_readwrite("delivery_time_s", &ChannelMessage::delivery_time_s)
+      .def_readwrite("payload", &ChannelMessage::payload);
 
   // Channel
   py::class_<Channel>(m, "Channel")
@@ -98,7 +100,87 @@ void BindCommunication(py::module_& m) {
       .def("prioritize", &Prioritizer::Prioritize,
            py::arg("observations"), py::arg("budget_bytes"),
            py::arg("bytes_per_observation") = 256)
-      .def("score", &Prioritizer::Score);
+      .def("score", &Prioritizer::Score)
+      .def("score_for_receiver", &Prioritizer::ScoreForReceiver,
+           py::arg("obs"), py::arg("receiver_model"), py::arg("receiver_id"),
+           py::arg("current_time_s"))
+      .def("prioritize_for_receiver", &Prioritizer::PrioritizeForReceiver,
+           py::arg("observations"), py::arg("receiver_model"),
+           py::arg("receiver_id"), py::arg("current_time_s"),
+           py::arg("budget_bytes"), py::arg("bytes_per_observation") = 256);
+
+  // ReceiverModelConfig
+  py::class_<ReceiverModelConfig>(m, "ReceiverModelConfig")
+      .def(py::init<>())
+      .def_readwrite("belief_decay_halflife_s", &ReceiverModelConfig::belief_decay_halflife_s)
+      .def_readwrite("novelty_threshold", &ReceiverModelConfig::novelty_threshold)
+      .def_readwrite("spatial_match_radius_m", &ReceiverModelConfig::spatial_match_radius_m)
+      .def_readwrite("position_change_scale_m", &ReceiverModelConfig::position_change_scale_m)
+      .def_readwrite("prune_threshold", &ReceiverModelConfig::prune_threshold);
+
+  // ReceiverModel (non-copyable; holds beliefs about each receiver)
+  py::class_<ReceiverModel>(m, "ReceiverModel")
+      .def(py::init<ReceiverModelConfig>())
+      .def("register_agent", &ReceiverModel::RegisterAgent,
+           py::arg("agent_id"), py::arg("initial_position"))
+      .def("update_agent_position", &ReceiverModel::UpdateAgentPosition)
+      .def("record_transmission",
+           py::overload_cast<const std::string&, const std::string&,
+                             const Position3D&, double, double>(
+               &ReceiverModel::RecordTransmission),
+           py::arg("receiver_id"), py::arg("entity_id"), py::arg("position"),
+           py::arg("confidence"), py::arg("time_s"))
+      .def("estimate_novelty", &ReceiverModel::EstimateNovelty)
+      .def("estimate_information_gain", &ReceiverModel::EstimateInformationGain)
+      .def("tick", &ReceiverModel::Tick);
+
+  // ── Realistic V2X link model (Phase 8.5) ──
+  py::class_<V2XConfig>(m, "V2XConfig")
+      .def(py::init<>())
+      .def_readwrite("tx_power_dbm", &V2XConfig::tx_power_dbm)
+      .def_readwrite("noise_floor_dbm", &V2XConfig::noise_floor_dbm)
+      .def_readwrite("ref_loss_db", &V2XConfig::ref_loss_db)
+      .def_readwrite("path_loss_exponent", &V2XConfig::path_loss_exponent)
+      .def_readwrite("shadowing_sigma_db", &V2XConfig::shadowing_sigma_db)
+      .def_readwrite("fading_sigma_db", &V2XConfig::fading_sigma_db)
+      .def_readwrite("sinr_threshold_db", &V2XConfig::sinr_threshold_db)
+      .def_readwrite("phy_rate_bps", &V2XConfig::phy_rate_bps)
+      .def_readwrite("cw_min", &V2XConfig::cw_min)
+      .def_readwrite("slot_time_us", &V2XConfig::slot_time_us)
+      .def_readwrite("base_latency_ms", &V2XConfig::base_latency_ms)
+      .def_readwrite("mtu_bytes", &V2XConfig::mtu_bytes);
+
+  py::class_<LinkConditions>(m, "LinkConditions")
+      .def(py::init<>())
+      .def_readonly("loss_rate", &LinkConditions::loss_rate)
+      .def_readonly("latency_ms", &LinkConditions::latency_ms)
+      .def_readonly("bandwidth_bps", &LinkConditions::bandwidth_bps)
+      .def_readonly("snr_db", &LinkConditions::snr_db)
+      .def_readonly("frame_error_rate", &LinkConditions::frame_error_rate)
+      .def_readonly("collision_prob", &LinkConditions::collision_prob)
+      .def_readonly("fragments", &LinkConditions::fragments);
+
+  py::class_<V2XLinkModel>(m, "V2XLinkModel")
+      .def(py::init<V2XConfig>(), py::arg("config") = V2XConfig{})
+      .def("path_loss_db", &V2XLinkModel::PathLossDb)
+      .def("snr_db", &V2XLinkModel::SnrDb)
+      .def("frame_error_rate", &V2XLinkModel::FrameErrorRate)
+      .def("collision_probability", &V2XLinkModel::CollisionProbability,
+           py::arg("num_contenders"), py::arg("duty"))
+      .def("fragment_count", &V2XLinkModel::FragmentCount)
+      .def("channel_busy_ratio", &V2XLinkModel::ChannelBusyRatio)
+      .def("evaluate", &V2XLinkModel::Evaluate, py::arg("distance_m"),
+           py::arg("num_contenders"), py::arg("offered_load_bps"),
+           py::arg("message_bytes"));
+
+  py::class_<DccController>(m, "DccController")
+      .def(py::init<double>(), py::arg("ema_alpha") = 0.3)
+      .def("update", &DccController::Update)
+      .def("rate_factor", &DccController::RateFactor)
+      .def("smoothed_cbr", &DccController::SmoothedCbr)
+      .def("adjust_budget", &DccController::AdjustBudget, py::arg("budget_bytes"),
+           py::arg("min_unit") = 0)
+      .def_static("rate_factor_for_cbr", &DccController::RateFactorForCbr);
 }
 
 }  // namespace omnicopilot

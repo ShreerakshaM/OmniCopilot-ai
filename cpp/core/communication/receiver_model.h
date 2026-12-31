@@ -16,11 +16,23 @@ namespace omnicopilot {
 
 /// Configuration for receiver belief modelling.
 struct ReceiverModelConfig {
-  /// How quickly our belief about what the receiver knows decays.
+  /// Half-life of our belief about what the receiver knows: after this many
+  /// seconds without a refresh, the believed confidence is halved.
   double belief_decay_halflife_s = 2.0;
 
   /// Minimum novelty score to justify transmission.
   double novelty_threshold = 0.3;
+
+  /// Observations without a track ID are matched to a known entity if they lie
+  /// within this horizontal distance of it.
+  double spatial_match_radius_m = 2.5;
+
+  /// An entity that moved this far (horizontally) from the position the receiver
+  /// last heard about is treated as fully novel again.
+  double position_change_scale_m = 5.0;
+
+  /// Known entities whose believed confidence decays below this are forgotten.
+  double prune_threshold = 0.05;
 };
 
 /// Estimated belief state of a single receiver agent.
@@ -36,6 +48,9 @@ struct ReceiverBelief {
     std::string entity_id;
     double estimated_confidence = 0.0;
     double last_informed_time_s = 0.0;
+    /// Position the receiver was last told about (for spatial matching).
+    Position3D position;
+    bool has_position = false;
   };
   std::vector<KnownEntity> known_entities;
 };
@@ -62,7 +77,20 @@ class ReceiverModel {
                           const std::string& entity_id,
                           double confidence, double time_s);
 
+  /// As above, also recording the position that was sent. Enables matching of
+  /// observations that carry no track ID, and detection of moved objects.
+  void RecordTransmission(const std::string& receiver_id,
+                          const std::string& entity_id,
+                          const Position3D& position, double confidence,
+                          double time_s);
+
+  /// Update a receiver's last known position.
+  void UpdateAgentPosition(const std::string& agent_id, Position3D position);
+
   /// Estimate the novelty of sending an observation to a specific receiver.
+  /// Novelty is 1 minus the receiver's (decayed) believed confidence in the
+  /// entity, raised to account for the entity having moved since it was sent.
+  /// An unknown receiver or entity is fully novel.
   /// @return Novelty score [0, 1]. 0 = they already know, 1 = completely new.
   double EstimateNovelty(const std::string& receiver_id,
                          const Observation& obs, double current_time_s) const;
@@ -73,10 +101,15 @@ class ReceiverModel {
                                  const Observation& obs,
                                  double current_time_s) const;
 
+  /// The configured novelty threshold below which sending is not worthwhile.
+  double NoveltyThreshold() const;
+
   /// Get the current belief state for a receiver.
   const ReceiverBelief* GetBelief(const std::string& agent_id) const;
 
-  /// Advance beliefs (decay confidence in what receivers know).
+  /// Advance beliefs: forget entities whose believed confidence has decayed
+  /// below the prune threshold. (Decay itself is evaluated lazily from the
+  /// time each entity was last sent.) A non-increasing time is a no-op.
   void Tick(double current_time_s);
 
  private:

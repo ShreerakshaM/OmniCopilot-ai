@@ -1,34 +1,43 @@
 # OmniCopilot
 
-**Cooperative Multimodal AI Under Communication Constraints**
+**Cooperative perception under communication constraints.**
 
-[![C++ CI](https://github.com/omnicopilot/omnicopilot/actions/workflows/ci-cpp.yml/badge.svg)](https://github.com/omnicopilot/omnicopilot/actions/workflows/ci-cpp.yml)
-[![Python CI](https://github.com/omnicopilot/omnicopilot/actions/workflows/ci-python.yml/badge.svg)](https://github.com/omnicopilot/omnicopilot/actions/workflows/ci-python.yml)
-[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
+Several vehicles with partial views build a shared, uncertainty-aware picture of the road.
+The question this project studies: *when the network is limited and realistic, can a
+communication policy that decides what to send, to whom and when beat sending everything or
+hand-written rules, and does that advantage survive when training assumed an ideal channel?*
 
----
-
-## What Is This?
-
-OmniCopilot is a multi-agent AI system where distributed agents with partial observations collaboratively build an uncertainty-aware world model, intelligently decide what information to share under resource constraints, and make collectively better decisions than any individual agent.
-
-**Core research question:**
-> Can intelligent, learned communication policies outperform naive broadcasting while using significantly less bandwidth — and do they discover emergent strategies that hand-designed systems cannot replicate?
-
-**First demonstration domain:** cooperative autonomous driving over V2X networks.
+> **Scope note — read first.** Perception is **simulated**: ground-truth objects degraded by a
+> literature-calibrated noise, dropout and false-positive model. No neural detector is
+> integrated. Results are therefore **relative comparisons** (cooperative lift, bandwidth
+> saved, learned vs. hand-designed at equal bandwidth), not absolute detection accuracy, and
+> must not be compared with published mAP. The V2X channel is an **analytic** model, not a
+> packet-level MAC simulator. See [Declared limitations](ARCHITECTURE_AND_PLAN.md).
 
 ---
 
-## Key Results
+## Status
 
-> ⚠️ **Work in progress** — results will be populated as experiments complete.
+| Area | State |
+|---|---|
+| World model, fusion, tracking (C++), trust, Byzantine consensus | Implemented; Results 03 and 05 measured |
+| Communication: channel, prioritizer, receiver model, serializer, network sim, V2X link model, DCC | Implemented and unit-tested |
+| RL communication policy (PPO variants, imitation warm start, constrained bandwidth) | Implemented; **experiments not yet run** |
+| Transfer experiment (ideal training → realistic V2X) | Implemented; **not yet run** |
+| Active information acquisition (C++ + evaluation harness) | Implemented; **evaluation not yet run** |
+| Anomaly detector, ablation table, detector-noise sweep | Implemented; **not yet run** |
+| LLM investigation layer (agent, RAG, feedback loop) | Implemented and tested offline; **needs a real LLM to be evaluated** |
 
-| Configuration | mAP | Bandwidth | Occluded Detection |
-|---|---|---|---|
-| Single Agent (baseline) | — | 0 | — |
-| Naive Broadcast | — | 100% | — |
-| Hand-designed Priority | — | — | — |
-| **Learned Policy (ours)** | — | — | — |
+`scripts/summarize_results.py` writes `results/SUMMARY.md` from the experiment output files;
+anything not run is printed as **NOT RUN**. This README does not hard-code numbers that were
+not produced by the code in this repository.
+
+### Measured so far (simulated detector, OPV2V `opv2v-2`)
+
+| Result | Finding |
+|---|---|
+| Cooperation lift ([`results/03`](results/03_detection_cooperation.md)) | Cooperative fusion lifts mAP by **+0.157** (0.251 → 0.409) and recall 0.45 → 0.70 at flat precision; gain rises with agent count and saturates around 4–5 agents; stable over 3 seeds |
+| Trust under a spoofer ([`results/05`](results/05_adversarial_robustness.md)) | Adversary trust falls to **0.05** while honest agents keep **0.88**; trust protects mAP by **+0.044** |
 
 ---
 
@@ -36,176 +45,125 @@ OmniCopilot is a multi-agent AI system where distributed agents with partial obs
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│                    PYTHON RESEARCH LAYER                      │
-│  Perception │ RL Policy │ LLM/RAG │ Evaluation │ Configs     │
+│  PYTHON: RL (Gymnasium + SB3 PPO), evaluation, reasoning     │
+│  (LLM client, RAG, investigation, feedback), experiments     │
 └──────────────────────────┬──────────────────────────────────┘
-                           │ pybind11
+                           │ pybind11 (_omnicopilot_cpp)
 ┌──────────────────────────┴──────────────────────────────────┐
-│                      C++ RUNTIME LAYER                        │
-│  World Model │ Communication Engine │ Trust │ Active Acq.    │
+│  C++17 CORE: world model, fusion + Kalman tracking, trust,   │
+│  anomaly detection, communication (channel, prioritizer,     │
+│  receiver model, serializer, V2X link model, DCC), active    │
+│  acquisition, agent runtime, network simulator               │
 └──────────────────────────┬──────────────────────────────────┘
                            │
 ┌──────────────────────────┴──────────────────────────────────┐
-│                    SIMULATION LAYER                           │
-│  OPV2V Replay │ CARLA │ Network Simulator │ Scenarios        │
+│  DATA: OPV2V loader, simulated detector                      │
 └─────────────────────────────────────────────────────────────┘
 ```
 
-**Languages:** C++17 (runtime) + Python 3.11+ (ML/research)
-**Interface contract:** Protocol Buffers
+The reasoning layer (LLM) is **advisory and non-real-time**. It never runs in the perception /
+fusion / communication loop, and its output is confidence-weighted evidence, never a command.
 
----
+## Quick start
 
-## Quick Start
-
-### Prerequisites
-
-- Ubuntu 22.04+
-- NVIDIA GPU with CUDA 12+
-- CMake ≥ 3.22, Ninja
-- Python 3.11+
-- [uv](https://docs.astral.sh/uv/) (Python package manager)
-- Protobuf compiler (`apt install protobuf-compiler`)
-
-### Setup
+Tested on Linux with Python ≥ 3.11 (the project requires it) and a C++17 toolchain.
 
 ```bash
-# Clone
-git clone https://github.com/omnicopilot/omnicopilot.git
-cd omnicopilot
+# C++ core. Needs CMake >= 3.22, Ninja and a C++17 compiler. Eigen, spdlog, GoogleTest and
+# pybind11 are downloaded automatically when not installed (network access to GitHub/GitLab).
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DOMNICOPILOT_BUILD_TESTS=ON -DOMNICOPILOT_BUILD_BINDINGS=ON
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
 
-# Install Python dependencies
-make install
-
-# Build C++ core
-make setup-cpp
-
-# Generate protobuf code
-make proto
-
-# Run tests
-make test
-
-# Download dataset (OPV2V subset)
-make download-data
+# Python (minimum for the experiments)
+pip install numpy scipy pyyaml gymnasium stable-baselines3 torch
+pytest tests/unit
 ```
 
-### Run Experiments
+Download OPV2V (see [`docs/datasets.md`](docs/datasets.md)), then:
 
 ```bash
-# Single agent baseline
-make baseline
-
-# Cooperative with intelligent communication
-make communication
-
-# Train RL communication policy
-make train-policy
-
-# Full ablation suite
-make ablation
-
-# Launch interactive demo
-make demo
+python scripts/reproduce.py --list                      # every headline result and what it needs
+python scripts/reproduce.py --result all --data-root <OPV2V>/test --module-dir build/cpp \
+       --out-dir results/repro --dry-run                # print the exact commands
+python scripts/reproduce.py --result all --preset fast ...   # smoke run (do NOT report these numbers)
+python scripts/reproduce.py --result summary --out-dir results/repro
 ```
 
----
+A guided walkthrough that needs no dataset: `python scripts/demo.py` (add
+`--module-dir build/cpp` for the V2X-channel and closed-loop sections).
 
-## Project Structure
-
-```
-omniworld/
-├── proto/                 # Protobuf definitions (THE interface contract)
-├── cpp/                   # C++ runtime (world model, communication, trust)
-│   ├── core/             # Core libraries
-│   ├── sim/              # Simulation interfaces
-│   ├── bindings/         # pybind11 Python bindings
-│   └── tests/            # C++ unit tests (gtest)
-├── python/omnicopilot/   # Python ML/research package
-│   ├── perception/       # Detection, tracking, cooperative models
-│   ├── fusion/           # Multi-source fusion, uncertainty, calibration
-│   ├── rl/              # RL communication policy (env, policy, training)
-│   ├── reasoning/        # LLM investigation agent, RAG
-│   ├── data/            # Dataset loaders (OPV2V, DAIR-V2X)
-│   ├── evaluation/      # Metrics, ablation runner
-│   └── config/          # Hydra experiment configs
-├── scripts/              # Experiment entry points
-├── tests/                # Python tests (unit, integration, property)
-├── docker/               # Dockerfiles and compose
-├── deploy/               # Observability configs (Prometheus, Grafana, OTel)
-├── docs/                 # Documentation
-└── data/                 # Datasets and results (DVC-managed, gitignored)
-```
-
----
-
-## Technology Stack
-
-| Layer | Technologies |
-|---|---|
-| **ML/Perception** | PyTorch 2, OpenPCDet, OpenCOOD, ONNX Runtime |
-| **RL** | CleanRL, Gymnasium, Ray RLlib |
-| **LLM/RAG** | vLLM, LangGraph, Qdrant, BGE embeddings |
-| **Runtime** | C++17, Protobuf, spdlog, pybind11 |
-| **Simulation** | CARLA, OPV2V, custom network sim |
-| **Experiment tracking** | Weights & Biases, Hydra, DVC |
-| **Quality** | mypy strict, ruff, clang-tidy, gtest, pytest, Hypothesis |
-| **Observability** | Prometheus, Grafana, OpenTelemetry |
-| **CI/CD** | GitHub Actions, Docker |
-
----
+### Running on Kaggle
+Kaggle's runtime is Python 3.12; the simulated detector avoids the spconv/mmcv problem that
+blocked a neural detector there. Build the C++ module in the notebook (`apt-get install ninja-build`; internet must be on so CMake can
+fetch the dependencies), then use `scripts/reproduce.py`. Save
+`results/` as a Kaggle output; session files are lost.
 
 ## Experiments
 
-### Experiment 1: Does cooperation help?
-Single agent vs. cooperative on occluded scenarios.
+| Question | Script | Output |
+|---|---|---|
+| Does cooperation help? | `analyze_detection_cooperation.py` | `detection_cooperation.json` |
+| Does that survive worse/better detectors? | `sweep_detector_noise.py` | `noise_sweep.json` |
+| Does smart communication save bandwidth? | `analyze_communication_bandwidth.py` | `communication_bandwidth.json` |
+| Does learning beat engineering, at equal bandwidth? | `train_comms_policy.py` (variants `mlp`, `candidate`, `+bc`, `+bandit`) | `rl_policy/rl_summary.json` |
+| Learned accuracy-vs-bandwidth curve | `constrained_bandwidth_sweep.py` | `constrained/…` |
+| Does the advantage transfer to realistic V2X and grow with density? | `transfer_experiment.py` | `transfer/…` |
+| Do requests find hidden objects faster? | `evaluate_active_acquisition.py` | `active.json` |
+| Does trust / anomaly detection defend fusion? | `adversarial_agent_demo.py` | `adversarial_demo.json` |
+| Which components matter? | `build_ablation_table.py` | `ablation.md` |
+| LLM investigation (single vs. team) | `run_investigation_demo.py --llm-url …` | `investigation.json` |
 
-### Experiment 2: Does intelligent communication help?
-Naive broadcast vs. AI-prioritized at same bandwidth.
+All comparisons use the same scenes and detector noise for every policy within a seed,
+report mean ± std over seeds, and give a paired bootstrap CI and t-test.
 
-### Experiment 3: Does learning beat engineering?
-Hand-designed prioritization vs. RL-learned policy.
+## Project structure
 
-### Experiment 4: Does active acquisition help?
-Passive sharing vs. active information requests.
+```
+proto/                 Protobuf definitions
+cpp/core/              World model, communication, trust, active acquisition, agent
+cpp/sim/               Network simulator (scenario engine / OPV2V replay are unimplemented stubs)
+cpp/bindings/          pybind11 module
+cpp/tests/             GoogleTest suites
+python/omnicopilot/
+  data/                OPV2V loader
+  perception/          Simulated detector (OpenCOOD wrapper is an unimplemented extension point)
+  rl/                  Environment, delivery models, policy, imitation, constrained RL, PPO factory
+  reasoning/           LLM client, RAG store, investigation agent/team, feedback loop
+  evaluation/          Metrics, paired statistics, harnesses, result summaries
+scripts/               Experiment entry points (see table above) and reproduce.py
+tests/unit/            Python tests
+results/               Written results and caveats
+```
 
-### Experiment 5: Robustness under degradation
-Performance under packet loss, latency, adversarial agents.
+## Quality
 
-### Experiment 6: Ablation study
-Systematic removal of each component to measure contribution.
+Python: `ruff`, `mypy`; C++: `clang-format`, `clang-tidy`; tests with pytest and GoogleTest.
+Several test suites run against fake backends (fake dataset, fake world model, scripted LLM)
+so logic is tested without data or a GPU; those tests do not validate fusion quality.
 
----
+## Honest limitations
 
-## Contributing
-
-1. Fork and create a feature branch.
-2. Make changes (all code must pass `make lint` and `make test`).
-3. Submit a pull request with description of changes and results.
-
-### Code Standards
-
-- **Python:** `mypy --strict`, `ruff` lint/format, Google docstrings.
-- **C++:** C++17, `clang-format` (Google style), `clang-tidy`.
-- **Tests:** >80% coverage. Property-based tests for mathematical properties.
-- **Configs:** All experiments reproducible from Hydra YAML + DVC data version.
-
----
+1. Simulated detector (see the scope note). A detector-noise sweep checks that conclusions do
+   not hinge on one calibration, but it is not a real-detector test.
+2. Analytic V2X model; no C-V2X Mode 4; ego-only policy with one fixed receiver.
+3. Scripted adversary, not a learned attacker.
+4. LLM results are meaningful only with a real model; the offline default is a heuristic
+   stand-in. The synthetic investigation scenarios encode their own signal-to-cause mapping.
+5. Active-acquisition "blind sectors" are a geometric proxy (no road map).
 
 ## License
 
 Apache 2.0 — see [LICENSE](LICENSE).
 
----
-
 ## Citation
 
-If you use OmniCopilot in your research:
-
 ```bibtex
-@software{omnicopilot2024,
-  title={OmniCopilot: Cooperative Multimodal AI Under Communication Constraints},
-  year={2024},
-  url={https://github.com/omnicopilot/omnicopilot}
+@software{omnicopilot,
+  title  = {OmniCopilot: Cooperative Perception Under Communication Constraints},
+  author = {TODO: authors},
+  year   = {TODO},
+  url    = {TODO: repository URL}
 }
 ```

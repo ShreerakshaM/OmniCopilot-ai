@@ -3,9 +3,12 @@
 
 #include <gtest/gtest.h>
 
+#include <stdexcept>
+
 #include "cpp/core/communication/budget_manager.h"
 #include "cpp/core/communication/channel.h"
 #include "cpp/core/communication/prioritizer.h"
+#include "cpp/core/communication/receiver_model.h"
 #include "cpp/core/communication/serializer.h"
 #include "cpp/core/world_model/entity.h"
 
@@ -125,6 +128,60 @@ TEST(SerializerTest, RoundTripBatch) {
     EXPECT_EQ(decoded[i].observation_id, "obs_" + std::to_string(i));
     EXPECT_DOUBLE_EQ(decoded[i].position.x, i * 10.0);
   }
+}
+
+TEST(SerializerTest, TruncatedBatchThrowsInsteadOfOverreading) {
+  Serializer ser;
+  Observation o;
+  o.observation_id = "o1";
+  o.agent_id = "a";
+  auto bytes = ser.SerializeBatch({o, o});
+  for (size_t cut : {size_t{0}, size_t{3}, size_t{4}, size_t{8}, bytes.size() / 2,
+                     bytes.size() - 1}) {
+    bool threw = false;
+    try {
+      ser.DeserializeBatch(bytes.data(), cut);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    EXPECT_TRUE(threw);
+  }
+}
+
+TEST(SerializerTest, ForgedBatchCountIsRejected) {
+  Serializer ser;
+  std::vector<uint8_t> forged = {0xFF, 0xFF, 0xFF, 0x7F, 0, 0, 0, 0};  // count = INT32_MAX
+  bool threw = false;
+  try {
+    ser.DeserializeBatch(forged.data(), forged.size());
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  EXPECT_TRUE(threw);
+}
+
+TEST(SerializerTest, ForgedStringLengthIsRejected) {
+  Serializer ser;
+  std::vector<uint8_t> forged = {0xFF, 0xFF, 0xFF, 0x7F};  // string length = INT32_MAX
+  bool threw = false;
+  try {
+    ser.DeserializeObservation(forged.data(), forged.size());
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  EXPECT_TRUE(threw);
+}
+
+TEST(SerializerTest, OutOfRangeObjectClassBecomesUnknown) {
+  Serializer ser;
+  Observation o;
+  o.object_class = ObjectClass::kPedestrian;
+  auto bytes = ser.SerializeObservation(o);
+  // Layout: 3 empty strings (3 x 4 bytes) then the class int32.
+  const size_t cls_offset = 12;
+  bytes[cls_offset] = 0x7F;
+  auto back = ser.DeserializeObservation(bytes.data(), bytes.size());
+  EXPECT_EQ(back.object_class, ObjectClass::kUnknown);
 }
 
 TEST(SerializerTest, EstimateSize) {
@@ -348,6 +405,125 @@ TEST(PrioritizerTest, EmptyObservations) {
   auto result = pri.Prioritize({}, 4096, 256);
   EXPECT_TRUE(result.selected.empty());
   EXPECT_TRUE(result.suppressed.empty());
+}
+
+// ─── Receiver Model Tests ───────────────────────────────────────────────────
+
+Observation MakeObs(const std::string& track, double x, double y, double conf) {
+  Observation o;
+  o.observation_id = "o_" + track;
+  o.track_id = track;
+  o.object_class = ObjectClass::kVehicle;
+  o.position = {x, y, 0.0};
+  o.confidence = conf;
+  return o;
+}
+
+TEST(ReceiverModelTest, UnknownReceiverOrEntityIsFullyNovel) {
+  ReceiverModel rm(ReceiverModelConfig{});
+  rm.RegisterAgent("B", {0, 0, 0});
+  auto obs = MakeObs("t1", 10, 0, 0.9);
+  EXPECT_DOUBLE_EQ(rm.EstimateNovelty("nobody", obs, 0.0), 1.0);
+  EXPECT_DOUBLE_EQ(rm.EstimateNovelty("B", obs, 0.0), 1.0);
+}
+
+TEST(ReceiverModelTest, JustSentEntityIsNotNovel) {
+  ReceiverModel rm(ReceiverModelConfig{});
+  rm.RegisterAgent("B", {0, 0, 0});
+  rm.RecordTransmission("B", "t1", Position3D{10, 0, 0}, 0.9, 1.0);
+  EXPECT_NEAR(rm.EstimateNovelty("B", MakeObs("t1", 10, 0, 0.9), 1.0), 0.1, 1e-9);
+}
+
+TEST(ReceiverModelTest, NoveltyRecoversWithHalfLife) {
+  ReceiverModelConfig cfg;
+  cfg.belief_decay_halflife_s = 2.0;
+  ReceiverModel rm(cfg);
+  rm.RegisterAgent("B", {0, 0, 0});
+  rm.RecordTransmission("B", "t1", Position3D{10, 0, 0}, 1.0, 0.0);
+  auto obs = MakeObs("t1", 10, 0, 1.0);
+  // One half-life: believed confidence 0.5 -> novelty 0.5.
+  EXPECT_NEAR(rm.EstimateNovelty("B", obs, 2.0), 0.5, 1e-9);
+  // Two half-lives: 0.25 -> novelty 0.75.
+  EXPECT_NEAR(rm.EstimateNovelty("B", obs, 4.0), 0.75, 1e-9);
+}
+
+TEST(ReceiverModelTest, MovedEntityBecomesNovelAgain) {
+  ReceiverModelConfig cfg;
+  cfg.position_change_scale_m = 5.0;
+  ReceiverModel rm(cfg);
+  rm.RegisterAgent("B", {0, 0, 0});
+  rm.RecordTransmission("B", "t1", Position3D{10, 0, 0}, 1.0, 0.0);
+  EXPECT_NEAR(rm.EstimateNovelty("B", MakeObs("t1", 12.5, 0, 1.0), 0.0), 0.5, 1e-9);
+  EXPECT_DOUBLE_EQ(rm.EstimateNovelty("B", MakeObs("t1", 20, 0, 1.0), 0.0), 1.0);
+}
+
+TEST(ReceiverModelTest, MatchesByPositionWhenNoTrackId) {
+  ReceiverModel rm(ReceiverModelConfig{});
+  rm.RegisterAgent("B", {0, 0, 0});
+  rm.RecordTransmission("B", "e1", Position3D{10, 0, 0}, 1.0, 0.0);
+  auto near = MakeObs("", 10.5, 0.5, 1.0);
+  auto far = MakeObs("", 40, 0, 1.0);
+  EXPECT_LT(rm.EstimateNovelty("B", near, 0.0), 0.5);
+  EXPECT_DOUBLE_EQ(rm.EstimateNovelty("B", far, 0.0), 1.0);
+}
+
+TEST(ReceiverModelTest, TickPrunesFadedBeliefs) {
+  ReceiverModelConfig cfg;
+  cfg.belief_decay_halflife_s = 1.0;
+  cfg.prune_threshold = 0.1;
+  ReceiverModel rm(cfg);
+  rm.RegisterAgent("B", {0, 0, 0});
+  rm.RecordTransmission("B", "t1", Position3D{0, 0, 0}, 1.0, 0.0);
+  rm.Tick(1.0);
+  EXPECT_EQ(rm.GetBelief("B")->known_entities.size(), 1u);
+  rm.Tick(5.0);  // 2^-5 ≈ 0.031 < 0.1
+  EXPECT_TRUE(rm.GetBelief("B")->known_entities.empty());
+}
+
+TEST(ReceiverModelTest, InformationGainScalesWithConfidence) {
+  ReceiverModel rm(ReceiverModelConfig{});
+  rm.RegisterAgent("B", {0, 0, 0});
+  EXPECT_NEAR(rm.EstimateInformationGain("B", MakeObs("t1", 0, 0, 0.6), 0.0), 0.6, 1e-9);
+}
+
+TEST(PrioritizerTest, ReceiverAwareSuppressesAlreadyKnown) {
+  Prioritizer pri(PrioritizationWeights{});
+  ReceiverModel rm(ReceiverModelConfig{});
+  rm.RegisterAgent("B", {0, 0, 0});
+  rm.RecordTransmission("B", "known", Position3D{5, 0, 0}, 0.95, 0.0);
+
+  std::vector<Observation> obs = {MakeObs("known", 5, 0, 0.95),
+                                  MakeObs("fresh", 30, 0, 0.9)};
+  auto result = pri.PrioritizeForReceiver(obs, rm, "B", 0.0, 4096, 256);
+
+  ASSERT_EQ(result.selected.size(), 1u);
+  EXPECT_EQ(result.selected[0].observation.track_id, "fresh");
+  EXPECT_EQ(result.selected[0].target_receiver, "B");
+  ASSERT_EQ(result.suppressed.size(), 1u);
+  EXPECT_EQ(result.suppressed[0].observation.track_id, "known");
+}
+
+TEST(PrioritizerTest, ReceiverAwareSavesBudgetForNovelObservations) {
+  Prioritizer pri(PrioritizationWeights{});
+  ReceiverModel rm(ReceiverModelConfig{});
+  rm.RegisterAgent("B", {0, 0, 0});
+  // Receiver already knows the two highest-confidence objects.
+  rm.RecordTransmission("B", "a", Position3D{0, 0, 0}, 0.99, 0.0);
+  rm.RecordTransmission("B", "b", Position3D{10, 0, 0}, 0.99, 0.0);
+  std::vector<Observation> obs = {MakeObs("a", 0, 0, 0.99), MakeObs("b", 10, 0, 0.99),
+                                  MakeObs("c", 20, 0, 0.6), MakeObs("d", 30, 0, 0.5)};
+  // Budget for 2 observations.
+  auto plain = pri.Prioritize(obs, 512, 256);
+  auto aware = pri.PrioritizeForReceiver(obs, rm, "B", 0.0, 512, 256);
+
+  auto has = [](const PrioritizationResult& r, const std::string& id) {
+    for (const auto& s : r.selected) if (s.observation.track_id == id) return true;
+    return false;
+  };
+  EXPECT_TRUE(has(plain, "a"));   // naive wastes budget on known objects
+  EXPECT_FALSE(has(aware, "a"));
+  EXPECT_TRUE(has(aware, "c"));
+  EXPECT_TRUE(has(aware, "d"));
 }
 
 }  // namespace

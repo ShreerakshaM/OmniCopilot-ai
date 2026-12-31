@@ -9,6 +9,10 @@ Policies compared (each decides WHICH detections an agent transmits under the bu
   - random     : keep a random subset within budget — naive baseline.
   - prioritized: the hand-designed C++ Prioritizer (safety x confidence x novelty x
                  time-sensitivity) selects top-K within budget — the smart policy.
+  - receiver_aware: as `prioritized`, but novelty/benefit come from the C++ ReceiverModel
+                 (Task 4.3). Agents transmit in turn; whatever the fusion center was
+                 already told (matched by position) is suppressed as redundant, so budget
+                 goes to information the receiver does not have yet.
 
 Only transmitted detections reach the C++ WorldModel for fusion; suppressed ones are
 dropped (as they would be on a congested channel). We sweep the budget (as a fraction of
@@ -49,9 +53,10 @@ def import_cpp(module_dir: str | None) -> Any:
     if module_dir:
         sys.path.insert(0, module_dir)
     import _omnicopilot_cpp as oc  # noqa: PLC0415
-    if not hasattr(oc, "Prioritizer"):
-        msg = "Built module has no Prioritizer binding — rebuild (cmake --build build)."
-        raise RuntimeError(msg)
+    for name in ("Prioritizer", "ReceiverModel"):
+        if not hasattr(oc, name):
+            msg = f"Built module has no {name} binding — rebuild (cmake --build build)."
+            raise RuntimeError(msg)
     return oc
 
 
@@ -77,8 +82,12 @@ def _dedupe(centers: np.ndarray, tol: float = 2.0) -> np.ndarray:
     return np.array(kept) if kept else np.zeros((0, 3))
 
 
+RECEIVER_ID = "fusion"
+
+
 def _select(oc: Any, policy: str, obs_list: list, budget_frac: float,
-            prioritizer: Any, rng: np.random.Generator) -> list:
+            prioritizer: Any, rng: np.random.Generator,
+            receiver_model: Any = None, now_s: float = 0.0) -> list:
     """Return the subset of this agent's observations transmitted under the policy."""
     n = len(obs_list)
     if n == 0:
@@ -93,6 +102,18 @@ def _select(oc: Any, policy: str, obs_list: list, budget_frac: float,
         budget_bytes = budget_count * BYTES_PER_OBS
         res = prioritizer.prioritize(obs_list, budget_bytes, BYTES_PER_OBS)
         return [s.observation for s in res.selected]
+    if policy == "receiver_aware":
+        if receiver_model is None:
+            msg = "receiver_aware policy needs a receiver_model"
+            raise ValueError(msg)
+        budget_bytes = budget_count * BYTES_PER_OBS
+        res = prioritizer.prioritize_for_receiver(
+            obs_list, receiver_model, RECEIVER_ID, now_s, budget_bytes, BYTES_PER_OBS)
+        chosen = [s.observation for s in res.selected]
+        for o in chosen:  # The fusion center now knows these.
+            receiver_model.record_transmission(
+                RECEIVER_ID, o.observation_id, o.position, float(o.confidence), now_s)
+        return chosen
     msg = f"unknown policy {policy}"
     raise ValueError(msg)
 
@@ -151,10 +172,14 @@ def run(oc: Any, data_root: Path, assoc_radius: float, frame_stride: int,
             cfg.fusion.association_max_distance_m = assoc_radius
             wm = oc.WorldModel(cfg)
             step = 1.0
+            rm = None
+            if policy == "receiver_aware":
+                rm = oc.ReceiverModel(oc.ReceiverModelConfig())
+                rm.register_agent(RECEIVER_ID, oc.Position3D())
             for aid, dets in per_agent.items():
                 obs_list = [_obs(oc, aid, f"{aid}_{j}", d, step) for j, d in enumerate(dets)]
                 total_avail += len(obs_list)
-                tx = _select(oc, policy, obs_list, budget_frac, prioritizer, rng)
+                tx = _select(oc, policy, obs_list, budget_frac, prioritizer, rng, rm, step)
                 total_tx += len(tx)
                 for o in tx:
                     wm.ingest_observations([o], 0.9)
@@ -171,12 +196,13 @@ def run(oc: Any, data_root: Path, assoc_radius: float, frame_stride: int,
             "bandwidth_frac": round(total_tx / max(total_avail, 1), 4),
         }
 
-    results = {"send_all": {}, "random": {}, "prioritized": {}}
+    results = {"send_all": {}, "random": {}, "prioritized": {}, "receiver_aware": {}}
     # send_all is budget-independent (upper bound) — compute once.
     results["send_all"]["1.0"] = score_policy("send_all", 1.0)
     for b in budgets:
         results["random"][str(b)] = score_policy("random", b)
         results["prioritized"][str(b)] = score_policy("prioritized", b)
+        results["receiver_aware"][str(b)] = score_policy("receiver_aware", b)
 
     return {
         "frames": len(frames_data),
@@ -204,7 +230,7 @@ def main() -> None:
             args.seed, args.budgets, args.max_scenarios)
 
     print("=" * 70)
-    print("PHASE 4 — ACCURACY vs. BANDWIDTH (hand-designed prioritization)")
+    print("PHASE 4 — ACCURACY vs. BANDWIDTH (prioritization, receiver-aware)")
     print("=" * 70)
     print(f"Frames: {r['frames']}  | assoc radius {r['assoc_radius_m']} m")
     sa = r["results"]["send_all"]["1.0"]
@@ -213,12 +239,14 @@ def main() -> None:
     print(f"\n{'budget':>8} {'policy':>12} {'actual_bw':>10} {'mAP':>8} "
           f"{'precision':>10} {'recall':>8}")
     for b in r["budgets"]:
-        for pol in ("random", "prioritized"):
+        for pol in ("random", "prioritized", "receiver_aware"):
             d = r["results"][pol][str(b)]
             print(f"{b:>8} {pol:>12} {d['bandwidth_frac']:>10} {d['mAP']:>8} "
                   f"{d['precision']:>10} {d['recall']:>8}")
     print("\nRead: at each budget, 'prioritized' mAP should beat 'random' and retain "
           "most of send_all's mAP -> smart comms holds accuracy at lower bandwidth.")
+    print("'receiver_aware' may use LESS bandwidth than its budget (redundant sends are "
+          "suppressed): compare mAP at equal actual_bw, not equal budget.")
     print("NOTE: simulated detector; prioritizer/budget are the real C++ components.")
 
     if args.out:

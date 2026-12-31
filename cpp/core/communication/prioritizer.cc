@@ -76,15 +76,81 @@ ScoredObservation Prioritizer::Score(const Observation& obs) const {
   // share for accuracy (likely true AND important). Proportional to safety x confidence.
   scored.receiver_benefit_score = scored.safety_score * obs.confidence;
 
-  // Total weighted score.
-  scored.total_score =
-      impl_->weights.safety_relevance * scored.safety_score +
-      impl_->weights.confidence * scored.confidence_score +
-      impl_->weights.novelty * scored.novelty_score +
-      impl_->weights.time_sensitivity * scored.time_sensitivity_score +
-      impl_->weights.receiver_benefit * scored.receiver_benefit_score;
-
+  scored.total_score = TotalScore(scored);
   return scored;
+}
+
+double Prioritizer::TotalScore(const ScoredObservation& scored) const {
+  return impl_->weights.safety_relevance * scored.safety_score +
+         impl_->weights.confidence * scored.confidence_score +
+         impl_->weights.novelty * scored.novelty_score +
+         impl_->weights.time_sensitivity * scored.time_sensitivity_score +
+         impl_->weights.receiver_benefit * scored.receiver_benefit_score;
+}
+
+ScoredObservation Prioritizer::ScoreForReceiver(
+    const Observation& obs, const ReceiverModel& receiver_model,
+    const std::string& receiver_id, double current_time_s) const {
+  ScoredObservation scored = Score(obs);
+  scored.target_receiver = receiver_id;
+  scored.novelty_score =
+      receiver_model.EstimateNovelty(receiver_id, obs, current_time_s);
+  // Benefit: how much the receiver's picture would improve, weighted by safety.
+  scored.receiver_benefit_score =
+      scored.safety_score *
+      receiver_model.EstimateInformationGain(receiver_id, obs, current_time_s);
+  scored.total_score = TotalScore(scored);
+  return scored;
+}
+
+PrioritizationResult Prioritizer::PrioritizeForReceiver(
+    const std::vector<Observation>& observations,
+    const ReceiverModel& receiver_model, const std::string& receiver_id,
+    double current_time_s, uint32_t budget_bytes,
+    uint32_t bytes_per_observation) const {
+  PrioritizationResult result;
+  if (observations.empty()) return result;
+
+  std::vector<ScoredObservation> candidates;
+  candidates.reserve(observations.size());
+  for (const auto& obs : observations) {
+    ScoredObservation scored =
+        ScoreForReceiver(obs, receiver_model, receiver_id, current_time_s);
+    if (scored.novelty_score < receiver_model.NoveltyThreshold()) {
+      result.total_suppressed_value += scored.total_score;
+      result.suppressed.push_back(std::move(scored));
+    } else {
+      candidates.push_back(std::move(scored));
+    }
+  }
+
+  SelectWithinBudget(std::move(candidates), budget_bytes, bytes_per_observation,
+                     result);
+  return result;
+}
+
+void Prioritizer::SelectWithinBudget(std::vector<ScoredObservation> scored,
+                                     uint32_t budget_bytes,
+                                     uint32_t bytes_per_observation,
+                                     PrioritizationResult& result) {
+  // Sort by total score (descending); stable so ties keep input order.
+  std::stable_sort(scored.begin(), scored.end(),
+                   [](const ScoredObservation& a, const ScoredObservation& b) {
+                     return a.total_score > b.total_score;
+                   });
+
+  uint32_t remaining_budget = budget_bytes;
+  for (auto& s : scored) {
+    const double value = s.total_score;
+    if (remaining_budget >= bytes_per_observation) {
+      result.total_selected_value += value;
+      result.selected.push_back(std::move(s));
+      remaining_budget -= bytes_per_observation;
+    } else {
+      result.total_suppressed_value += value;
+      result.suppressed.push_back(std::move(s));
+    }
+  }
 }
 
 PrioritizationResult Prioritizer::Prioritize(
@@ -96,33 +162,14 @@ PrioritizationResult Prioritizer::Prioritize(
     return result;
   }
 
-  // Score all observations.
   std::vector<ScoredObservation> scored;
   scored.reserve(observations.size());
   for (const auto& obs : observations) {
     scored.push_back(Score(obs));
   }
 
-  // Sort by total score (descending).
-  std::sort(scored.begin(), scored.end(),
-            [](const ScoredObservation& a, const ScoredObservation& b) {
-              return a.total_score > b.total_score;
-            });
-
-  // Select top-K within budget.
-  uint32_t remaining_budget = budget_bytes;
-
-  for (auto& s : scored) {
-    if (remaining_budget >= bytes_per_observation) {
-      result.selected.push_back(std::move(s));
-      result.total_selected_value += s.total_score;
-      remaining_budget -= bytes_per_observation;
-    } else {
-      result.suppressed.push_back(std::move(s));
-      result.total_suppressed_value += s.total_score;
-    }
-  }
-
+  SelectWithinBudget(std::move(scored), budget_bytes, bytes_per_observation,
+                     result);
   return result;
 }
 

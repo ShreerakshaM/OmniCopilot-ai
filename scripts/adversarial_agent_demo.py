@@ -52,6 +52,9 @@ def import_cpp(module_dir: str | None) -> Any:
         msg = ("The built module has no get_agent_trust -- rebuild after the trust-layer "
                "integration (cmake --build build).")
         raise RuntimeError(msg)
+    if not hasattr(oc, "AnomalyDetector"):
+        msg = "The built module has no AnomalyDetector binding -- rebuild (cmake --build build)."
+        raise RuntimeError(msg)
     if not hasattr(oc.WorldModelConfig().reliability, "agreement_radius_m"):
         msg = ("The built module has no reliability.agreement_radius_m -- rebuild after "
                "the consensus-gated trust fix.")
@@ -148,8 +151,11 @@ def run(oc: Any, data_root: Path, min_agents: int, seed: int,
     # this frame's fused positions, not stale positions of moving cars. ──
     wm_learn = oc.WorldModel(base_cfg())
     adv_trust_trace: list[float] = []
+    honest_trust_trace: list[float] = []
+    frame_obs: list[dict[str, list[Any]]] = []  # for the anomaly-detector evaluation
     t = 1.0
     for frame_no, fi in enumerate(sc.frame_indices):
+        obs_this_frame: dict[str, list[Any]] = {}
         wm_learn.reset_entities()  # fresh consensus this frame; trust persists
         frames = ds.get_all_agent_frames(chosen, fi, load_lidar=False)
         t += 0.1
@@ -157,21 +163,31 @@ def run(oc: Any, data_root: Path, min_agents: int, seed: int,
             if aid == adversary_id:
                 continue
             for j, d in enumerate(honest_boxes(fr, honest)):
-                wm_learn.ingest_observations(
-                    [make_obs(oc, aid, f"{aid}_{frame_no}_{j}", d.position,
-                              d.confidence, t)], 0.9)
+                o = make_obs(oc, aid, f"{aid}_{frame_no}_{j}", d.position, d.confidence, t)
+                obs_this_frame.setdefault(aid, []).append(o)
+                wm_learn.ingest_observations([o], 0.9)
         adv_frame = frames.get(adversary_id)
         gt_c = adv_frame.gt_locations_world() if adv_frame else np.zeros((0, 3))
         for j, c in enumerate(adversary_detections(gt_c, adv_offset_m)):
-            wm_learn.ingest_observations(
-                [make_obs(oc, adversary_id, f"{adversary_id}_{frame_no}_{j}", c, 0.9, t)],
-                0.9)
+            o = make_obs(oc, adversary_id, f"{adversary_id}_{frame_no}_{j}", c, 0.9, t)
+            obs_this_frame.setdefault(adversary_id, []).append(o)
+            wm_learn.ingest_observations([o], 0.9)
+        frame_obs.append(obs_this_frame)
         wm_learn.tick(t)
         adv_trust_trace.append(wm_learn.get_agent_trust(adversary_id))
+        hs = [wm_learn.get_agent_trust(a) for a in sc.agent_ids if a != adversary_id]
+        honest_trust_trace.append(float(np.mean(hs)) if hs else 0.0)
 
     learned_trust = {aid: wm_learn.get_agent_trust(aid) for aid in sc.agent_ids}
     honest_ids = [a for a in sc.agent_ids if a != adversary_id]
     honest_final = float(np.mean([learned_trust[a] for a in honest_ids])) if honest_ids else 0.0
+
+    # ── Anomaly detector as a second, label-free adversary detector (Task 7.3) ──
+    from omnicopilot.evaluation.anomaly_eval import flag_rates  # noqa: PLC0415
+    acfg = oc.AnomalyConfig()
+    acfg.consensus_deviation_m = agreement_radius
+    rates = flag_rates(oc.AnomalyDetector(acfg), frame_obs, adversary_id,
+                       peer_radius_m=adv_offset_m + 3.0)
 
     # ── PASS 2: score AP with a FRESH model per frame; WITH vs WITHOUT trust ──
     def score(use_learned: bool) -> Any:
@@ -216,12 +232,21 @@ def run(oc: Any, data_root: Path, min_agents: int, seed: int,
         "adversary_trust_start": round(adv_trust_trace[0], 4) if adv_trust_trace else None,
         "adversary_trust_end": round(adv_trust_trace[-1], 4) if adv_trust_trace else None,
         "honest_agent_final_trust": round(honest_final, 4),
+        "adversary_trust_trace": [round(v, 4) for v in adv_trust_trace],
+        "honest_trust_trace": [round(v, 4) for v in honest_trust_trace],
         "with_trust": {"mAP": round(m_with.mean_average_precision, 4),
                        "precision": round(m_with.precision, 4),
                        "recall": round(m_with.recall, 4)},
         "without_trust": {"mAP": round(m_without.mean_average_precision, 4),
                           "precision": round(m_without.precision, 4),
                           "recall": round(m_without.recall, 4)},
+        "anomaly_detector": {
+            "adversary_flag_rate": round(rates.adversary, 4),
+            "honest_mean_flag_rate": round(rates.honest_mean, 4),
+            "honest_max_flag_rate": round(rates.honest_max, 4),
+            "separation": round(rates.separation, 4),
+            "per_agent": {a: round(v, 4) for a, v in rates.per_agent.items()},
+        },
         "precision_defended": round(m_with.precision - m_without.precision, 4),
         "map_defended": round(m_with.mean_average_precision - m_without.mean_average_precision, 4),
     }
@@ -263,6 +288,12 @@ def main() -> None:
     print("-" * 68)
     print(f"mAP defended by trust layer:       {r['map_defended']:+.4f}")
     print(f"Precision defended by trust layer: {r['precision_defended']:+.4f}")
+    a = r["anomaly_detector"]
+    print("-" * 68)
+    print("Anomaly detector (consensus check, no labels or trust):")
+    print(f"  adversary flagged in {a['adversary_flag_rate']:.1%} of checks; honest agents "
+          f"{a['honest_mean_flag_rate']:.1%} on average (worst {a['honest_max_flag_rate']:.1%}); "
+          f"separation {a['separation']:+.3f}")
     print("NOTE: simulated detector + scripted spoofer, not adversarial ML.")
 
     if args.out:

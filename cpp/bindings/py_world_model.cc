@@ -36,7 +36,12 @@ void BindWorldModel(py::module_& m) {
       .value("VEHICLE", ObjectClass::kVehicle)
       .value("PEDESTRIAN", ObjectClass::kPedestrian)
       .value("CYCLIST", ObjectClass::kCyclist)
-      .value("TRUCK", ObjectClass::kTruck);
+      .value("TRUCK", ObjectClass::kTruck)
+      .value("MOTORCYCLE", ObjectClass::kMotorcycle)
+      .value("BUS", ObjectClass::kBus)
+      .value("STATIC_OBSTACLE", ObjectClass::kStaticObstacle)
+      .value("TRAFFIC_SIGN", ObjectClass::kTrafficSign)
+      .value("TRAFFIC_LIGHT", ObjectClass::kTrafficLight);
 
   // EntityState enum
   py::enum_<EntityState>(m, "EntityState")

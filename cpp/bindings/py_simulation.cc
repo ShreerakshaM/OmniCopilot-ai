@@ -14,6 +14,7 @@ namespace omnicopilot {
 void BindWorldModel(py::module_& m);
 void BindCommunication(py::module_& m);
 void BindAgent(py::module_& m);
+void BindSafety(py::module_& m);
 
 }  // namespace omnicopilot
 
@@ -23,4 +24,5 @@ PYBIND11_MODULE(_omnicopilot_cpp, m) {
   omnicopilot::BindWorldModel(m);
   omnicopilot::BindCommunication(m);
   omnicopilot::BindAgent(m);
+  omnicopilot::BindSafety(m);
 }

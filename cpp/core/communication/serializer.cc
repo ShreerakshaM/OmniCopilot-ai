@@ -25,7 +25,16 @@ void WriteDouble(std::vector<uint8_t>& buf, double val) {
   std::memcpy(buf.data() + offset, &val, sizeof(double));
 }
 
-double ReadDouble(const uint8_t* data, size_t& offset) {
+// Reads validate against the buffer size: payloads arrive from the network and
+// must never be trusted. Malformed input throws std::runtime_error.
+void Require(size_t offset, size_t need, size_t size) {
+  if (need > size || offset > size - need) {
+    throw std::runtime_error("serializer: truncated or malformed payload");
+  }
+}
+
+double ReadDouble(const uint8_t* data, size_t size, size_t& offset) {
+  Require(offset, sizeof(double), size);
   double val;
   std::memcpy(&val, data + offset, sizeof(double));
   offset += sizeof(double);
@@ -38,7 +47,8 @@ void WriteInt32(std::vector<uint8_t>& buf, int32_t val) {
   std::memcpy(buf.data() + offset, &val, sizeof(int32_t));
 }
 
-int32_t ReadInt32(const uint8_t* data, size_t& offset) {
+int32_t ReadInt32(const uint8_t* data, size_t size, size_t& offset) {
+  Require(offset, sizeof(int32_t), size);
   int32_t val;
   std::memcpy(&val, data + offset, sizeof(int32_t));
   offset += sizeof(int32_t);
@@ -54,9 +64,10 @@ void WriteString(std::vector<uint8_t>& buf, const std::string& s) {
   }
 }
 
-std::string ReadString(const uint8_t* data, size_t& offset) {
-  int32_t len = ReadInt32(data, offset);
-  if (len < 0) return "";
+std::string ReadString(const uint8_t* data, size_t size, size_t& offset) {
+  int32_t len = ReadInt32(data, size, offset);
+  if (len < 0) throw std::runtime_error("serializer: negative string length");
+  Require(offset, static_cast<size_t>(len), size);
   std::string s(reinterpret_cast<const char*>(data + offset),
                 static_cast<size_t>(len));
   offset += static_cast<size_t>(len);
@@ -105,27 +116,31 @@ Observation Serializer::DeserializeObservation(const uint8_t* data,
   Observation obs;
   size_t offset = 0;
 
-  obs.observation_id = ReadString(data, offset);
-  obs.agent_id = ReadString(data, offset);
-  obs.track_id = ReadString(data, offset);
+  obs.observation_id = ReadString(data, size, offset);
+  obs.agent_id = ReadString(data, size, offset);
+  obs.track_id = ReadString(data, size, offset);
 
-  obs.object_class = static_cast<ObjectClass>(ReadInt32(data, offset));
-  obs.sensor_type = ReadInt32(data, offset);
+  const int32_t cls = ReadInt32(data, size, offset);
+  obs.object_class = (cls >= static_cast<int32_t>(ObjectClass::kUnknown) &&
+                      cls <= static_cast<int32_t>(ObjectClass::kTrafficLight))
+                         ? static_cast<ObjectClass>(cls)
+                         : ObjectClass::kUnknown;
+  obs.sensor_type = ReadInt32(data, size, offset);
 
-  obs.position.x = ReadDouble(data, offset);
-  obs.position.y = ReadDouble(data, offset);
-  obs.position.z = ReadDouble(data, offset);
+  obs.position.x = ReadDouble(data, size, offset);
+  obs.position.y = ReadDouble(data, size, offset);
+  obs.position.z = ReadDouble(data, size, offset);
 
-  obs.velocity.vx = ReadDouble(data, offset);
-  obs.velocity.vy = ReadDouble(data, offset);
-  obs.velocity.vz = ReadDouble(data, offset);
+  obs.velocity.vx = ReadDouble(data, size, offset);
+  obs.velocity.vy = ReadDouble(data, size, offset);
+  obs.velocity.vz = ReadDouble(data, size, offset);
 
-  obs.confidence = ReadDouble(data, offset);
-  obs.timestamp_s = ReadDouble(data, offset);
-  obs.length = ReadDouble(data, offset);
-  obs.width = ReadDouble(data, offset);
-  obs.height = ReadDouble(data, offset);
-  obs.heading = ReadDouble(data, offset);
+  obs.confidence = ReadDouble(data, size, offset);
+  obs.timestamp_s = ReadDouble(data, size, offset);
+  obs.length = ReadDouble(data, size, offset);
+  obs.width = ReadDouble(data, size, offset);
+  obs.height = ReadDouble(data, size, offset);
+  obs.heading = ReadDouble(data, size, offset);
 
   return obs;
 }
@@ -150,13 +165,21 @@ std::vector<uint8_t> Serializer::SerializeBatch(
 std::vector<Observation> Serializer::DeserializeBatch(const uint8_t* data,
                                                       size_t size) const {
   size_t offset = 0;
-  int32_t count = ReadInt32(data, offset);
+  const int32_t count = ReadInt32(data, size, offset);
+  if (count < 0) throw std::runtime_error("serializer: negative batch count");
+  // Each entry needs at least its 4-byte length prefix; this bounds `count` by the
+  // payload so a forged count cannot trigger a huge allocation.
+  if (static_cast<size_t>(count) > (size - offset) / sizeof(int32_t)) {
+    throw std::runtime_error("serializer: batch count exceeds payload");
+  }
 
   std::vector<Observation> batch;
   batch.reserve(static_cast<size_t>(count));
 
   for (int32_t i = 0; i < count; ++i) {
-    int32_t obs_size = ReadInt32(data, offset);
+    const int32_t obs_size = ReadInt32(data, size, offset);
+    if (obs_size < 0) throw std::runtime_error("serializer: negative entry size");
+    Require(offset, static_cast<size_t>(obs_size), size);
     batch.push_back(DeserializeObservation(data + offset,
                                            static_cast<size_t>(obs_size)));
     offset += static_cast<size_t>(obs_size);

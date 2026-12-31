@@ -83,8 +83,13 @@ def run(
     min_agents: int,
     seed: int,
     max_scenarios: int | None,
+    noise_scale: float = 1.0,
 ) -> dict:
-    """Compute single-agent vs cooperative AP across sampled frames."""
+    """Compute single-agent vs cooperative AP across sampled frames.
+
+    `noise_scale` multiplies the simulated detector's imperfections (0 = perfect,
+    1 = default calibration, 2 = twice as noisy) for sensitivity sweeps.
+    """
     from omnicopilot.data.opv2v import OPV2VDataset
     from omnicopilot.evaluation.metrics import compute_map
     from omnicopilot.perception.simulated_detector import (
@@ -98,7 +103,7 @@ def run(
     if max_scenarios is not None:
         sids = sids[:max_scenarios]
 
-    detector = SimulatedDetector(DetectorNoiseConfig(), seed=seed)
+    detector = SimulatedDetector(DetectorNoiseConfig().scaled(noise_scale), seed=seed)
 
     single_preds: list[np.ndarray] = []
     coop_preds: list[np.ndarray] = []
@@ -210,6 +215,7 @@ def run(
         "data_root": str(data_root),
         "assoc_radius_m": assoc_radius,
         "seed": seed,
+        "noise_scale": noise_scale,
         "frames": n_frames,
         "detector": "SimulatedDetector (GT + V2X-ViT-calibrated noise/dropout) "
         "-- NOT a neural network",
@@ -240,6 +246,7 @@ def main() -> None:
     p.add_argument("--min-agents", type=int, default=2)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--max-scenarios", type=int, default=None)
+    p.add_argument("--noise-scale", type=float, default=1.0, help="detector imperfection multiplier")
     p.add_argument("--out", type=Path, default=None)
     args = p.parse_args()
 
@@ -252,6 +259,7 @@ def main() -> None:
         args.min_agents,
         args.seed,
         args.max_scenarios,
+        args.noise_scale,
     )
 
     print("=" * 68)

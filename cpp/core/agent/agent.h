@@ -11,6 +11,8 @@
 #include <vector>
 
 #include "cpp/core/communication/channel.h"
+#include "cpp/core/communication/prioritizer.h"
+#include "cpp/core/communication/receiver_model.h"
 #include "cpp/core/world_model/entity.h"
 #include "cpp/core/world_model/world_model.h"
 
@@ -22,6 +24,23 @@ struct AgentConfig {
   Position3D initial_position;
   WorldModelConfig world_model_config;
   ChannelConfig channel_config;
+
+  /// Communication policy: weights for the hand-designed prioritizer and the
+  /// receiver belief model used when peers are registered.
+  PrioritizationWeights prioritization;
+  ReceiverModelConfig receiver_model;
+
+  /// Transmit budget per Step, per destination (a broadcast counts as one).
+  uint32_t tx_budget_bytes_per_step = 4096;
+  /// Planning estimate of one serialized observation.
+  uint32_t bytes_per_observation = 256;
+
+  /// Prior trust given to observations received from peers (the world model
+  /// blends this with its adaptive per-agent trust).
+  double incoming_trust = 0.7;
+
+  /// If false the agent only listens: it never produces outgoing messages.
+  bool share_observations = true;
 };
 
 /// The main agent runtime — observe, fuse, decide, communicate loop.
@@ -43,13 +62,37 @@ class Agent {
   Agent(Agent&&) noexcept;
   Agent& operator=(Agent&&) noexcept;
 
+  /// Register a peer this agent communicates with. With at least one peer the
+  /// agent sends a receiver-aware message to each peer (suppressing what that
+  /// peer is believed to know); with none it broadcasts. Re-registering is a no-op.
+  void AddPeer(const std::string& peer_id, Position3D position);
+
   /// Process one simulation step.
+  ///  1. Local observations are fused.
+  ///  2. Incoming messages are deserialized and fused. Messages addressed to
+  ///     another agent, echoes of this agent's own observations, and malformed
+  ///     payloads are ignored (counted in GetStats()).
+  ///  3. The world model advances to `current_time_s`.
+  ///  4. The outgoing messages for this step are recomputed from this step's
+  ///     LOCAL observations only (peers' observations are not relayed).
   /// @param local_observations Observations from this agent's perception.
   /// @param incoming_messages Messages received from other agents.
   /// @param current_time_s Current simulation time.
   void Step(const std::vector<Observation>& local_observations,
             const std::vector<ChannelMessage>& incoming_messages,
             double current_time_s);
+
+  /// Counters for diagnosing the communication path.
+  struct Stats {
+    uint64_t messages_received = 0;
+    uint64_t messages_ignored_misaddressed = 0;
+    uint64_t messages_ignored_malformed = 0;
+    uint64_t observations_received = 0;
+    uint64_t observations_sent = 0;
+    uint64_t observations_suppressed = 0;
+    uint64_t bytes_sent = 0;
+  };
+  Stats GetStats() const;
 
   /// Get messages this agent wants to transmit (output of communication policy).
   std::vector<ChannelMessage> GetOutgoingMessages() const;

@@ -18,6 +18,7 @@ add_library(omnicopilot_core STATIC
   core/communication/receiver_model.cc
   core/communication/budget_manager.cc
   core/communication/serializer.cc
+  core/communication/v2x_model.cc
 
   # Trust
   core/trust/reliability.cc
@@ -71,6 +72,7 @@ if(OMNICOPILOT_BUILD_BINDINGS)
     bindings/py_world_model.cc
     bindings/py_communication.cc
     bindings/py_agent.cc
+    bindings/py_safety.cc
     bindings/py_simulation.cc
   )
 
@@ -94,6 +96,11 @@ if(OMNICOPILOT_BUILD_TESTS)
     tests/test_fusion.cc
     tests/test_communication.cc
     tests/test_trust.cc
+    tests/test_anomaly.cc
+    tests/test_active_acquisition.cc
+    tests/test_network_sim.cc
+    tests/test_v2x_model.cc
+    tests/test_agent.cc
     tests/test_spatial_index.cc
     tests/test_temporal_tracker.cc
   )
