@@ -14,6 +14,15 @@ Sequential, budget-coupled formulation (so PPO is the right tool, not bolted on)
 The detector (SimulatedDetector), fusion (C++ WorldModel) and metric (compute_map) are the
 REAL components — the env is a thin RL wrapper, not a re-simulation.
 
+Channel: transmitted detections go through a delivery model (see ``channel_sim``).
+``IdealDelivery`` (default) is lossless; ``V2XDelivery`` drops them according to distance,
+contention, load, fragmentation and a staleness deadline. The ego's receiver is the first
+other agent in the frame (fixed per episode). The observation always carries channel
+features (link quality, collision probability, busy ratio), constant under the ideal
+channel, so a policy trained ideal can be evaluated realistic with the same input shape.
+The optional DCC rule (``use_dcc``) throttles the per-step cap from the busy ratio: the
+hand-designed congestion-control baseline for a learned policy to beat.
+
 Honest caveat: reward uses GT mAP as a TRAINING signal (offline). Deployment would act on
 features only. Simulated detector, not a CNN.
 """
@@ -28,15 +37,19 @@ import numpy as np
 import numpy.typing as npt
 from gymnasium import spaces
 
+from omnicopilot.rl.channel_sim import DeliveryModel, IdealDelivery
+
 
 class CommunicationEnv(gym.Env):
     """Communication-policy env over OPV2V scenarios (one scenario = one episode)."""
 
     metadata: dict[str, Any] = {"render_modes": []}
 
-    # Per-candidate feature count (see _features): conf, safety, range_norm,
-    # crowding, novelty, budget_frac_remaining.
-    FEATS = 6
+    # Per-candidate feature count (see _features): conf, safety, range_norm, crowding,
+    # novelty among own candidates, budget_frac_remaining, novelty w.r.t. the receiver.
+    FEATS = 7
+    # Global features: budget_frac, link_quality, collision_prob, busy_ratio.
+    GLOBAL = 4
 
     def __init__(
         self,
@@ -51,6 +64,9 @@ class CommunicationEnv(gym.Env):
         frame_stride: int = 5,
         assoc_radius: float = 2.5,
         seed: int = 0,
+        delivery: DeliveryModel | None = None,
+        use_dcc: bool = False,
+        step_duration_s: float = 0.5,
     ) -> None:
         super().__init__()
         if module_dir:
@@ -69,7 +85,11 @@ class CommunicationEnv(gym.Env):
         self._lam = lam_bandwidth
         self._assoc_radius = assoc_radius
         self._rng = np.random.default_rng(seed)
-        self._detector = SimulatedDetector(DetectorNoiseConfig(), seed=seed)
+        # Separate stream for channel losses: how many detections a policy sends must not
+        # change which scenarios come next (paired evaluation across policies).
+        self._chan_rng = np.random.default_rng(seed + 7919)
+        self._make_detector = lambda sd: SimulatedDetector(DetectorNoiseConfig(), seed=sd)
+        self._detector = self._make_detector(seed)
 
         self._ds = OPV2VDataset(data_root)
         self._ds.load()
@@ -79,9 +99,13 @@ class CommunicationEnv(gym.Env):
             msg = f"No scenario with >= {min_agents} agents under {data_root}"
             raise RuntimeError(msg)
         self._frame_stride = frame_stride
+        self._delivery: DeliveryModel = delivery or IdealDelivery()
+        self._step_duration_s = step_duration_s
+        self._dcc = oc.DccController(0.3) if use_dcc else None
+        self._last_own_bytes = 0
 
-        # Observation: per-candidate features (padded to num_obs_max) + 1 global budget.
-        obs_dim = num_obs_max * self.FEATS + 1
+        # Observation: per-candidate features (padded to num_obs_max) + global features.
+        obs_dim = num_obs_max * self.FEATS + self.GLOBAL
         self.observation_space = spaces.Box(-np.inf, np.inf, (obs_dim,), np.float32)
         # Action: a transmit logit per candidate slot. >0 => transmit (centred at 0 so a
         # fresh Gaussian policy sends ~half). Wider range than [0,1] so PPO can push
@@ -107,6 +131,10 @@ class CommunicationEnv(gym.Env):
             return 0.65
         return 0.7  # vehicle default
 
+    def set_delivery(self, delivery: DeliveryModel) -> None:
+        """Swap the delivery model (e.g. train on ideal, evaluate on realistic V2X)."""
+        self._delivery = delivery
+
     def _features(self, dets: list, ego_xyz: np.ndarray) -> np.ndarray:
         """(num_obs_max, FEATS) feature matrix for this frame's ego candidates."""
         f = np.zeros((self._num_obs_max, self.FEATS), dtype=np.float32)
@@ -129,13 +157,25 @@ class CommunicationEnv(gym.Env):
             f[i, 3] = crowd
             f[i, 4] = nov
             f[i, 5] = self._budget_left / max(self._episode_budget, 1)
+            # Receiver novelty: far from everything the receiver already detects => 1.
+            recv = self._cur_frame_data["recv_xy"]
+            if len(recv):
+                f[i, 6] = min(float(np.min(np.linalg.norm(recv - centers[i, :2], axis=1))) / 10.0, 1.0)
+            else:
+                f[i, 6] = 1.0
         return f
+
+    def _channel_obs(self):
+        fd = self._cur_frame_data
+        return self._delivery.observe(fd["dist_to_recv"], fd["n_agents"], fd["other_bytes"])
 
     def _build_obs(self) -> npt.NDArray[np.float32]:
         ego = self._cur_frame_data["ego_xyz"]
         feats = self._features(self._cur_candidates, ego).reshape(-1)
-        budget = np.array([self._budget_left / max(self._episode_budget, 1)], np.float32)
-        return np.concatenate([feats, budget]).astype(np.float32)
+        ch = self._channel_obs()
+        glob = np.array([self._budget_left / max(self._episode_budget, 1),
+                         ch.link_quality, ch.collision_prob, ch.busy_ratio], np.float32)
+        return np.concatenate([feats, glob]).astype(np.float32)
 
     def _load_frame(self) -> None:
         """Populate ego candidates + per-agent detections for the current frame."""
@@ -157,9 +197,19 @@ class CommunicationEnv(gym.Env):
         gt_union = _dedupe(np.vstack(all_c)) if all_c else np.zeros((0, 3))
         gt7 = np.hstack([gt_union, np.tile([4.5, 2.0, 1.5, 0.0], (len(gt_union), 1))]) if len(gt_union) else np.zeros((0, 7))
 
+        recv_id = next(a for a in aids if a != ego_id)  # min_agents >= 2 guarantees one.
+        recv_dets, recv_xyz = per_agent[recv_id]
+        ego_xyz = per_agent[ego_id][1]
+        recv_xy = (np.array([d.position[:2] for d in recv_dets], dtype=np.float64)
+                   if recv_dets else np.zeros((0, 2)))
+        other_bytes = sum(len(per_agent[a][0]) for a in aids if a != ego_id) * self._obs_bytes
         self._cur_candidates = per_agent[ego_id][0]
-        self._cur_frame_data = {"ego_id": ego_id, "ego_xyz": per_agent[ego_id][1],
-                                "per_agent": per_agent, "gt7": gt7}
+        self._cur_frame_data = {
+            "ego_id": ego_id, "ego_xyz": ego_xyz, "per_agent": per_agent, "gt7": gt7,
+            "recv_id": recv_id, "recv_xy": recv_xy, "n_agents": len(aids),
+            "dist_to_recv": float(np.linalg.norm(np.asarray(ego_xyz)[:2] - np.asarray(recv_xyz)[:2])),
+            "other_bytes": int(other_bytes),
+        }
 
     def _fuse_and_map(self, transmit_dets: list) -> float:
         """Fuse (all non-ego agents' detections) + the ego's TRANSMITTED subset; return mAP."""
@@ -188,6 +238,27 @@ class CommunicationEnv(gym.Env):
         m = compute_map([preds], [fd["gt7"]], iou_thresholds=np.array([0.5, 0.7]))
         return float(m.mean_average_precision)
 
+    def seed_eval(self, seed: int) -> None:
+        """Reset the scenario sampler and detector noise to a known state.
+
+        Call before evaluating each policy with the same `seed` so every policy sees the
+        same scenario sequence and detector noise (paired comparison).
+        """
+        self._rng = np.random.default_rng(seed)
+        self._chan_rng = np.random.default_rng(seed + 7919)
+        self._detector = self._make_detector(seed)
+
+    def set_bandwidth_lambda(self, lam: float) -> None:
+        """Set the bandwidth penalty weight (the Lagrange multiplier in constrained RL)."""
+        if lam < 0.0:
+            msg = "bandwidth lambda must be >= 0"
+            raise ValueError(msg)
+        self._lam = float(lam)
+
+    def candidate_count(self) -> int:
+        """Number of ego candidates in the current frame the policy can act on."""
+        return min(len(self._cur_candidates), self._num_obs_max)
+
     # ── gym API ────────────────────────────────────────────────────────────
     def reset(self, *, seed: int | None = None, options: dict | None = None):
         super().reset(seed=seed)
@@ -196,6 +267,9 @@ class CommunicationEnv(gym.Env):
         self._frames = list(sc.frame_indices[::self._frame_stride])
         self._fi_idx = 0
         self._budget_left = self._episode_budget
+        self._last_own_bytes = 0
+        if self._dcc is not None:
+            self._dcc = self._oc.DccController(0.3)
         self._load_frame()
         return self._build_obs(), {}
 
@@ -211,6 +285,12 @@ class CommunicationEnv(gym.Env):
         scores = np.asarray(action, dtype=np.float64)[:n]
         max_by_budget = int(self._budget_left // self._obs_bytes)
         cap = int(min(self._per_step_cap, max_by_budget))
+        if self._dcc is not None:
+            # Congestion control: scale the cap by the rate factor from the channel busy
+            # ratio, including our own load from the previous step.
+            ch = self._channel_obs()
+            own_busy = (self._last_own_bytes * 8.0 / self._step_duration_s) / 6e6
+            cap = int(round(cap * self._dcc.update(min(1.0, ch.busy_ratio + own_busy))))
         want = [i for i in range(n) if scores[i] > 0.0]
         if len(want) > cap:  # over budget -> keep highest-scored
             want = list(np.array(want)[np.argsort(-scores[want])][:cap])
@@ -226,7 +306,13 @@ class CommunicationEnv(gym.Env):
         if self._cur_frame_data.get("map_silent") is None:
             self._cur_frame_data["map_silent"] = self._fuse_and_map([])
         map_silent = self._cur_frame_data["map_silent"]
-        map_tx = self._fuse_and_map(transmit)
+        # Only what the channel actually delivers reaches the receiver.
+        fd = self._cur_frame_data
+        result = self._delivery.deliver(len(transmit), fd["dist_to_recv"], fd["n_agents"],
+                                        bytes_sent, fd["other_bytes"], self._chan_rng)
+        delivered = [d for d, ok in zip(transmit, result.delivered) if ok]
+        self._last_own_bytes = bytes_sent
+        map_tx = self._fuse_and_map(delivered)
         delta = map_tx - map_silent
         frac_sent = len(transmit) / max(n, 1)
         reward = delta - self._lam * frac_sent
@@ -235,7 +321,9 @@ class CommunicationEnv(gym.Env):
         terminated = self._fi_idx >= len(self._frames)
         truncated = False
         info = {"delta_map": delta, "bytes_sent": bytes_sent,
-                "budget_left": self._budget_left, "n_transmitted": len(transmit)}
+                "budget_left": self._budget_left, "n_transmitted": len(transmit),
+                "n_delivered": len(delivered), "n_candidates": n, "msg_loss_rate": result.loss_rate,
+                "latency_ms": result.latency_ms, "stale": result.stale}
         if not terminated:
             self._load_frame()
             obs = self._build_obs()
