@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import warnings
+
 import numpy as np
 import numpy.typing as npt
 
@@ -66,7 +68,9 @@ def paired_compare(
     """Compare matched samples a and b (same length, paired by index).
 
     The p-value is a two-sided paired t-test (scipy); it is None if scipy is missing,
-    there are fewer than 2 pairs, or all differences are identical.
+    there are fewer than 2 pairs, or the differences are (numerically) constant -- a t-test
+    on identical values is undefined, and scipy's cancellation warning would otherwise
+    surface as a misleading p-value.
     """
     av = np.asarray(a, dtype=np.float64)
     bv = np.asarray(b, dtype=np.float64)
@@ -82,11 +86,15 @@ def paired_compare(
     lo, hi = bootstrap_ci(diff, confidence, n_resamples, seed)
 
     p: float | None = None
-    if diff.size >= 2 and std_d > 0.0:
+    constant = float(np.ptp(diff)) <= 1e-9 * max(1.0, abs(mean_d))
+    if diff.size >= 2 and std_d > 0.0 and not constant:
         try:
             from scipy import stats  # noqa: PLC0415
 
-            p = float(stats.ttest_1samp(diff, 0.0).pvalue)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                value = float(stats.ttest_1samp(diff, 0.0).pvalue)
+            p = value if np.isfinite(value) else None
         except ImportError:
             p = None
     return PairedResult(
