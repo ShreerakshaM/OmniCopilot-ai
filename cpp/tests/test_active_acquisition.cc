@@ -3,6 +3,8 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
+
 #include "cpp/core/active_acquisition/info_value.h"
 #include "cpp/core/active_acquisition/request_manager.h"
 #include "cpp/core/active_acquisition/source_selector.h"

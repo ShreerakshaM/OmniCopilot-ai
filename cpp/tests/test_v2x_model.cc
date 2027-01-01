@@ -3,6 +3,8 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
+
 #include "cpp/core/communication/v2x_model.h"
 #include "cpp/sim/network_sim.h"
 
