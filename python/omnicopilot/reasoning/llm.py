@@ -96,6 +96,7 @@ class OpenAICompatibleClient:
             with self._opener.open(req, timeout=self._timeout) as resp:
                 payload = json.loads(resp.read().decode())
         except urllib.error.HTTPError as e:
+            e.close()  # An HTTPError owns the open response; release the connection.
             msg = f"LLM HTTP {e.code}: {e.reason}"
             raise LLMError(msg) from e
         except (urllib.error.URLError, TimeoutError, OSError) as e:
