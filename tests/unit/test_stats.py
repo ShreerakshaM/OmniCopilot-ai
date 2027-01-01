@@ -75,3 +75,15 @@ def test_paired_compare_single_pair_has_no_p_value() -> None:
 def test_paired_compare_rejects_length_mismatch() -> None:
     with pytest.raises(ValueError, match="equal length"):
         paired_compare([1.0, 2.0], [1.0])
+
+
+def test_near_constant_differences_give_no_p_value_and_no_warning() -> None:
+    import warnings
+
+    base = np.array([0.30, 0.31, 0.29, 0.30])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # The project runs tests with warnings as errors.
+        r = paired_compare(base + 0.03, base)  # Differences equal up to float rounding.
+    assert r.mean_diff == pytest.approx(0.03)
+    assert r.p_value is None
+    assert r.wins == 4

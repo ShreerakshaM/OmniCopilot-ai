@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -80,15 +81,22 @@ class _Handler(BaseHTTPRequestHandler):
         pass
 
 
+@contextlib.contextmanager
 def _server():
+    """Local server that is fully torn down (thread joined, socket closed) on exit."""
     srv = HTTPServer(("127.0.0.1", 0), _Handler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    return srv, f"http://127.0.0.1:{srv.server_port}/v1"
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{srv.server_port}/v1"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5)
 
 
 def test_client_round_trip_sends_model_messages_and_key() -> None:
-    srv, url = _server()
-    try:
+    with _server() as url:
         _Handler.mode = "ok"
         c = OpenAICompatibleClient(url, "m1", api_key="secret", timeout_s=5)
         assert c.complete([{"role": "user", "content": "ping"}], max_tokens=7) == "pong"
@@ -96,20 +104,15 @@ def test_client_round_trip_sends_model_messages_and_key() -> None:
         assert _Handler.last_body["max_tokens"] == 7
         assert _Handler.last_body["messages"][0]["content"] == "ping"
         assert _Handler.last_auth == "Bearer secret"
-    finally:
-        srv.shutdown()
 
 
 @pytest.mark.parametrize("mode,match", [("500", "HTTP 500"), ("garbage", "non-JSON"),
                                         ("empty", "no choices")])
 def test_client_maps_failures_to_llm_error(mode: str, match: str) -> None:
-    srv, url = _server()
-    try:
+    with _server() as url:
         _Handler.mode = mode
         with pytest.raises(LLMError, match=match):
             OpenAICompatibleClient(url, "m", timeout_s=5).complete([])
-    finally:
-        srv.shutdown()
 
 
 def test_client_reports_unreachable_server() -> None:
